@@ -1,7 +1,9 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
-streamlit>=1.50.0
-torch>=2.1.0
-huggingface-hub>=0.25.0
-pandas>=2.0.0
-numpy>=1.26.0
-openpyxl>=3.1.0
+streamlit>=1.45,<2
+torch>=2.2,<3
+transformers>=4.45
+sentencepiece>=0.2.0
+accelerate>=0.30.0
+pandas>=2.2,<3
+numpy>=1.26,<3
+openpyxl>=3.1,<4

@@ -1,7 +1,9 @@
 """
 Aplikasi Streamlit Penilaian Esai Otomatis Bahasa Indonesia (10 Soal Statis)
-Mendukung 2 Mode: Input Manual (1 Siswa) & Upload CSV (Penilaian Massal)
-Model: BGE-M3 Frozen Backbone + CustomBGERegressionHead (Skenario 2)
+Mendukung 2 Mode:
+  - Tab 1: Input Manual (1 Siswa, 10 Soal)
+  - Tab 2: Upload Excel / CSV (Format Long: 1 baris = 1 soal + perbandingan one-by-one Skor Guru)
+Model: BGE-M3 Frozen Backbone + Ensemble 5-Fold CustomBGERegressionHead (Skenario 2)
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 
@@ -22,9 +25,9 @@ from model_utils import (
     MODEL_NAME,
     SCORE_MAX,
     SCORE_MIN,
+    compute_evaluation_metrics,
     format_file_size,
     load_bge_scorer,
-    overall_grade,
     predict_essays,
     resolve_checkpoint_path,
 )
@@ -118,7 +121,7 @@ ESSAY_QUESTIONS: list[dict[str, str]] = [
     },
 ]
 
-# Contoh 10 jawaban siswa sesuai 10 soal asli (untuk tombol Demo & Template CSV)
+# Contoh 10 jawaban siswa & skor guru contoh (untuk tombol Demo & Template Excel/CSV)
 DEMO_ANSWERS: list[str] = [
     (
         "Poster adalah media publikasi yang berisi gambar dan tulisan. Poster digunakan "
@@ -185,6 +188,8 @@ DEMO_ANSWERS: list[str] = [
         "kelas, menyapu halaman, mengumpulkan sampah, dan merawat tanaman dengan penuh semangat."
     ),
 ]
+
+DEMO_TEACHER_SCORES: list[int] = [9, 9, 10, 8, 9, 9, 10, 9, 10, 9]
 
 # ---------------------------------------------------------------------------
 # Styling Editorial Akademik (Warm Paper + Forest Green + Terracotta + Slate)
@@ -389,20 +394,18 @@ st.markdown(
             border-left: 4px solid #6B7280;
         }
 
-        /* Badge Kategori Skor */
-        .cat-tag {
+        /* Badge Selisih Error One-by-One */
+        .diff-tag {
             display: inline-block;
             font-size: 0.75rem;
             font-weight: 600;
-            padding: 0.14rem 0.52rem;
+            padding: 0.12rem 0.5rem;
             border-radius: 4px;
-            margin-left: 0.4rem;
+            margin-left: 0.35rem;
         }
-        .cat-sangat-baik { color: #154C3B; background: #E6F2EE; border: 1px solid #C2DDD4; }
-        .cat-baik        { color: #1E496E; background: #E8F1F8; border: 1px solid #C5DBEC; }
-        .cat-cukup       { color: #9A3F10; background: #FCEEE6; border: 1px solid #F3D1BD; }
-        .cat-bimbingan   { color: #9F1239; background: #FCE8EC; border: 1px solid #F5C2CE; }
-        .cat-kosong      { color: #57534E; background: #F0EEEA; border: 1px solid #DDD9D0; }
+        .diff-exact { color: #154C3B; background: #E6F2EE; border: 1px solid #C2DDD4; }
+        .diff-close { color: #1E496E; background: #E8F1F8; border: 1px solid #C5DBEC; }
+        .diff-far   { color: #9A3F10; background: #FCEEE6; border: 1px solid #F3D1BD; }
 
         /* Sidebar Info Box */
         .sidebar-spec {
@@ -435,61 +438,75 @@ st.markdown(
 
 
 # ---------------------------------------------------------------------------
-# Fungsi Utilitas UI & CSV/Excel
+# Fungsi Utilitas Template & Pembacaan Excel / CSV (Format Long)
 # ---------------------------------------------------------------------------
-def category_css_class(kategori: str) -> str:
-    mapping = {
-        "Sangat Baik": "cat-sangat-baik",
-        "Baik": "cat-baik",
-        "Cukup": "cat-cukup",
-        "Perlu Bimbingan": "cat-bimbingan",
-        "Belum Dijawab": "cat-kosong",
-    }
-    return mapping.get(kategori, "cat-kosong")
-
-
 def _norm_col(name: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "_", str(name).strip().lower()).strip("_")
 
 
-def build_csv_template_bytes() -> bytes:
-    """Membuat template CSV format Wide (1 baris = 1 siswa, Jawaban_1..Jawaban_10)."""
-    sample_row: dict[str, str] = {
-        "Nama_Siswa": "Ahmad Pratama",
-        "Nama_Sekolah": "SMAN 1 Porong",
-        "Kelas": "XI IPA 1",
-    }
-    for i, ans in enumerate(DEMO_ANSWERS, start=1):
-        sample_row[f"Jawaban_{i}"] = ans
+def _build_template_df() -> pd.DataFrame:
+    """Membuat DataFrame template Format Long (1 baris = 1 soal + Skor_Guru opsional)."""
+    rows = []
+    for idx, (ans, teacher_score) in enumerate(zip(DEMO_ANSWERS, DEMO_TEACHER_SCORES), start=1):
+        rows.append(
+            {
+                "Nama_Siswa": "Ahmad Pratama",
+                "Nama_Sekolah": "SMAN 1 Porong",
+                "Kelas": "XI IPA 1",
+                "No_Soal": idx,
+                "Jawaban": ans,
+                "Skor_Guru": teacher_score,
+            }
+        )
+    return pd.DataFrame(rows)
 
-    df_tpl = pd.DataFrame([sample_row])
-    return df_tpl.to_csv(index=False).encode("utf-8-sig")
+
+def build_long_excel_template_bytes() -> bytes:
+    """Template Excel (.xlsx) Format Long siap diedit/diunggah."""
+    df_tpl = _build_template_df()
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df_tpl.to_excel(writer, sheet_name="Data_Esai", index=False)
+        ws = writer.sheets["Data_Esai"]
+        col_widths = {"A": 18, "B": 18, "C": 12, "D": 10, "E": 60, "F": 12}
+        for col_letter, width in col_widths.items():
+            ws.column_dimensions[col_letter].width = width
+    return buf.getvalue()
 
 
-def read_uploaded_csv(file_bytes: bytes) -> pd.DataFrame:
-    """Membaca CSV dengan deteksi otomatis encoding (UTF-8/Latin-1) & pemisah (, atau ;)."""
+def build_long_csv_template_bytes() -> bytes:
+    """Template CSV (.csv) Format Long siap diedit/diunggah."""
+    return _build_template_df().to_csv(index=False).encode("utf-8-sig")
+
+
+def read_uploaded_table(file_name: str, file_bytes: bytes) -> pd.DataFrame:
+    """Membaca file Excel (.xlsx/.xls) atau CSV (deteksi otomatis encoding & delimiter)."""
+    ext = Path(file_name).suffix.lower()
+    if ext in {".xlsx", ".xls"}:
+        return pd.read_excel(io.BytesIO(file_bytes), dtype=object)
+
     last_err: Exception | None = None
     for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
         try:
             text = file_bytes.decode(enc)
-            df = pd.read_csv(io.StringIO(text), sep=None, engine="python", dtype=str)
-            return df
+            return pd.read_csv(io.StringIO(text), sep=None, engine="python", dtype=str)
         except Exception as exc:
             last_err = exc
-    raise ValueError(f"File CSV tidak dapat dibaca: {last_err}")
+    raise ValueError(f"File tidak dapat dibaca: {last_err}")
 
 
-def normalize_wide_csv(df_raw: pd.DataFrame) -> tuple[pd.DataFrame | None, str | None]:
+def normalize_long_table(df_raw: pd.DataFrame) -> tuple[pd.DataFrame | None, str | None]:
     """
-    Memvalidasi dan menormalisasi CSV format Wide menjadi kolom standar:
-    Nama_Siswa, Nama_Sekolah, Kelas, Jawaban_1 .. Jawaban_10.
+    Memvalidasi dan menormalisasi Excel/CSV Format Long menjadi kolom standar:
+      Nama_Siswa, Nama_Sekolah, Kelas, No_Soal, Jawaban, Skor_Guru (NaN jika tidak ada).
+    Mendukung alias kolom dataset skripsi (Email Address, Nama Sekolah, No_Soal, Jawaban, Skor_Total/rater).
     """
     if df_raw is None or df_raw.empty:
-        return None, "File CSV kosong atau tidak memiliki baris data."
+        return None, "File kosong atau tidak memiliki baris data."
 
     df = df_raw.dropna(how="all").copy()
     if df.empty:
-        return None, "Semua baris pada file CSV kosong."
+        return None, "Semua baris pada file kosong."
 
     col_lookup: dict[str, str] = {}
     for orig_col in df.columns:
@@ -503,41 +520,39 @@ def normalize_wide_csv(df_raw: pd.DataFrame) -> tuple[pd.DataFrame | None, str |
                 return col_lookup[alias]
         return None
 
+    ans_col = pick_col(
+        ["jawaban", "response_text", "jawaban_siswa", "teks_jawaban", "esai", "answer", "text"]
+    )
+    if ans_col is None:
+        return (
+            None,
+            "Kolom jawaban (`Jawaban` / `response_text`) tidak ditemukan pada file. "
+            "Gunakan tombol **Unduh Template Excel (.xlsx)** agar format kolom sesuai.",
+        )
+
     name_col = pick_col(["nama_siswa", "nama", "siswa", "student_name", "email_address", "email"])
     school_col = pick_col(["nama_sekolah", "sekolah", "school", "asal_sekolah"])
     class_col = pick_col(["kelas", "class", "rombel"])
+    qnum_col = pick_col(["no_soal", "nomor_soal", "soal_no", "response_number", "soal_ke", "no"])
+    label_col = pick_col(
+        [
+            "skor_guru",
+            "score_label",
+            "label",
+            "skor_total",
+            "rater",
+            "skor_aktual",
+            "skor_asli",
+            "nilai_guru",
+            "ground_truth",
+            "actual_score",
+            "skor",
+        ]
+    )
 
-    answer_cols: list[str | None] = []
-    missing_nums: list[int] = []
-    for n in range(1, 11):
-        matched = pick_col(
-            [
-                f"jawaban_{n}",
-                f"jawaban{n}",
-                f"soal_{n}",
-                f"soal{n}",
-                f"j_{n}",
-                f"j{n}",
-                f"q_{n}",
-                f"q{n}",
-                str(n),
-            ]
-        )
-        answer_cols.append(matched)
-        if matched is None:
-            missing_nums.append(n)
-
-    if missing_nums:
-        missing_str = ", ".join(f"`Jawaban_{n}`" for n in missing_nums)
-        return (
-            None,
-            f"Kolom jawaban berikut tidak ditemukan di CSV: {missing_str}. "
-            "Gunakan tombol **Unduh Template CSV** agar nama kolom sesuai format.",
-        )
-
-    out_rows: list[dict[str, str]] = []
+    out_rows: list[dict[str, Any]] = []
     for idx, (_, row) in enumerate(df.iterrows(), start=1):
-        def _val(col: str | None, default: str) -> str:
+        def _str_val(col: str | None, default: str) -> str:
             if col is None:
                 return default
             raw = row.get(col)
@@ -545,30 +560,68 @@ def normalize_wide_csv(df_raw: pd.DataFrame) -> tuple[pd.DataFrame | None, str |
                 return default
             return str(raw).strip()
 
-        rec: dict[str, str] = {
-            "Nama_Siswa": _val(name_col, f"Siswa {idx}"),
-            "Nama_Sekolah": _val(school_col, "-"),
-            "Kelas": _val(class_col, "-"),
-        }
-        for n, acol in enumerate(answer_cols, start=1):
-            raw_ans = row.get(acol) if acol is not None else ""
-            rec[f"Jawaban_{n}"] = "" if pd.isna(raw_ans) else str(raw_ans).strip()
-        out_rows.append(rec)
+        raw_q = row.get(qnum_col) if qnum_col is not None else None
+        q_num = idx
+        if raw_q is not None and not pd.isna(raw_q):
+            m = re.search(r"\d+", str(raw_q))
+            if m:
+                q_num = int(m.group(0))
+
+        teacher_score: float | None = None
+        if label_col is not None:
+            raw_lbl = row.get(label_col)
+            if raw_lbl is not None and not pd.isna(raw_lbl):
+                lbl_str = str(raw_lbl).strip().replace(",", ".")
+                if lbl_str != "":
+                    try:
+                        teacher_score = float(lbl_str)
+                    except ValueError:
+                        teacher_score = None
+
+        raw_ans = row.get(ans_col)
+        ans_text = "" if pd.isna(raw_ans) else str(raw_ans).strip()
+
+        out_rows.append(
+            {
+                "Nama_Siswa": _str_val(name_col, "Siswa 1"),
+                "Nama_Sekolah": _str_val(school_col, "-"),
+                "Kelas": _str_val(class_col, "-"),
+                "No_Soal": q_num,
+                "Jawaban": ans_text,
+                "Skor_Guru": teacher_score,
+            }
+        )
 
     return pd.DataFrame(out_rows), None
 
 
-def build_excel_bytes(df_rekap: pd.DataFrame, df_detail: pd.DataFrame) -> bytes:
-    """Mengekspor hasil penilaian massal ke Excel (.xlsx) dengan 2 sheet rapi."""
+def build_batch_excel_bytes(
+    df_one_by_one: pd.DataFrame,
+    df_rekap_siswa: pd.DataFrame,
+    metrics: dict[str, float] | None = None,
+) -> bytes:
+    """Mengekspor hasil penilaian batch ke Excel (.xlsx) dengan multi-sheet rapi."""
     buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        df_rekap.to_excel(writer, sheet_name="Rekap_Per_Siswa", index=False)
-        df_detail.to_excel(writer, sheet_name="Detail_Per_Soal", index=False)
+    sheets: list[tuple[str, pd.DataFrame]] = [
+        ("Perbandingan_One_by_One", df_one_by_one),
+        ("Rekap_Per_Siswa", df_rekap_siswa),
+    ]
+    if metrics is not None:
+        df_metrics = pd.DataFrame(
+            [
+                {"Metrik": "QWK (Quadratic Weighted Kappa)", "Nilai": round(metrics["qwk"], 4)},
+                {"Metrik": "Gwet's AC2", "Nilai": round(metrics["ac2"], 4)},
+                {"Metrik": "RMSE", "Nilai": round(metrics["rmse"], 4)},
+                {"Metrik": "MAE", "Nilai": round(metrics["mae"], 4)},
+                {"Metrik": "Exact Match (%)", "Nilai": round(metrics["exact_match"], 2)},
+                {"Metrik": "Selisih <= 1 Poin (%)", "Nilai": round(metrics["within_1"], 2)},
+            ]
+        )
+        sheets.append(("Metrik_Evaluasi", df_metrics))
 
-        for sheet_name, df_sheet in [
-            ("Rekap_Per_Siswa", df_rekap),
-            ("Detail_Per_Soal", df_detail),
-        ]:
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        for sheet_name, df_sheet in sheets:
+            df_sheet.to_excel(writer, sheet_name=sheet_name, index=False)
             ws = writer.sheets[sheet_name]
             for col_idx, col_name in enumerate(df_sheet.columns, start=1):
                 max_len = max(
@@ -582,49 +635,34 @@ def build_excel_bytes(df_rekap: pd.DataFrame, df_detail: pd.DataFrame) -> bytes:
     return buf.getvalue()
 
 
-# ---------------------------------------------------------------------------
-# Deteksi Dinamis: Lokal (tanpa API) vs Streamlit Cloud (HuggingFace API)
-# ---------------------------------------------------------------------------
-def resolve_hf_runtime_config() -> tuple[str | None, str]:
-    """
-    Mendeteksi HF_TOKEN secara dinamis:
-      - Di Streamlit Community Cloud: membaca st.secrets["HF_TOKEN"] -> Mode API (hemat RAM)
-      - Di lokal (tanpa secrets.toml / HF_TOKEN, atau jika AES_MODE=local):
-        mengembalikan None -> Mode Lokal penuh tanpa memanggil API HuggingFace.
-    """
-    if os.environ.get("AES_MODE", "").strip().lower() == "local":
-        return None, "hf-inference"
+def _topic_for_question(no_soal: int) -> str:
+    if 1 <= no_soal <= len(ESSAY_QUESTIONS):
+        return ESSAY_QUESTIONS[no_soal - 1]["topik"]
+    return "-"
 
-    token: str | None = None
-    provider = "hf-inference"
 
-    try:
-        if "HF_TOKEN" in st.secrets:
-            token = str(st.secrets["HF_TOKEN"]).strip() or None
-        if "HF_PROVIDER" in st.secrets:
-            provider = str(st.secrets["HF_PROVIDER"]).strip() or provider
-    except Exception:
-        pass
+def _question_text_for(no_soal: int) -> str:
+    if 1 <= no_soal <= len(ESSAY_QUESTIONS):
+        return ESSAY_QUESTIONS[no_soal - 1]["soal"]
+    return f"Soal {no_soal}"
 
-    if not token:
-        token = os.environ.get("HF_TOKEN", "").strip() or None
-    if os.environ.get("HF_PROVIDER", "").strip():
-        provider = os.environ["HF_PROVIDER"].strip()
 
-    return token, provider
+def _format_signed_diff(diff: int) -> str:
+    if diff > 0:
+        return f"+{diff}"
+    return str(diff)
 
 
 # ---------------------------------------------------------------------------
-# Cache Model (di-load 1x saja agar cepat saat inferensi)
+# Deteksi Lingkungan & Cache Model (Langsung di Lokal maupun Streamlit Cloud)
 # ---------------------------------------------------------------------------
-@st.cache_resource(show_spinner="Memuat model Ensemble 5-Fold BGE-M3...")
-def get_cached_model(ckpt_path_str: str, hf_token: str | None, hf_provider: str):
-    return load_bge_scorer(
-        ckpt_path_str,
-        model_name=MODEL_NAME,
-        hf_token=hf_token,
-        hf_provider=hf_provider,
-    )
+IS_CLOUD = Path("/mount/src").exists()
+os.environ.setdefault("AES_TORCH_THREADS", "2")
+
+
+@st.cache_resource(show_spinner="Memuat model Ensemble 5-Fold BGE-M3 (pemuatan pertama ±30–60 detik)...")
+def get_cached_model(ckpt_path_str: str):
+    return load_bge_scorer(ckpt_path_str, model_name=MODEL_NAME)
 
 
 # ---------------------------------------------------------------------------
@@ -645,10 +683,10 @@ def init_state() -> None:
 
     if "last_result" not in st.session_state:
         st.session_state["last_result"] = None
-    if "csv_result" not in st.session_state:
-        st.session_state["csv_result"] = None
-    if "csv_file_sig" not in st.session_state:
-        st.session_state["csv_file_sig"] = None
+    if "batch_result" not in st.session_state:
+        st.session_state["batch_result"] = None
+    if "batch_file_sig" not in st.session_state:
+        st.session_state["batch_file_sig"] = None
 
 
 def fill_demo_data() -> None:
@@ -675,8 +713,6 @@ init_state()
 # Sidebar: Informasi Model & Aksi Cepat
 # ---------------------------------------------------------------------------
 base_dir = Path(__file__).resolve().parent
-hf_token, hf_provider = resolve_hf_runtime_config()
-is_api_mode = bool(hf_token)
 
 checkpoint_error = None
 checkpoint_path = None
@@ -692,16 +728,14 @@ with st.sidebar:
         if checkpoint_path is not None and checkpoint_path.suffix in {".pt", ".pth"}
         else "Single-Fold (.bin)"
     )
-    backend_label = (
-        f"HuggingFace API ({hf_provider})" if is_api_mode else "Lokal (Tanpa API)"
-    )
+    env_label = "Streamlit Cloud (Langsung)" if IS_CLOUD else "Lokal (Langsung)"
     st.markdown(
         f"""
         <div class="sidebar-spec">
             <strong>Backbone:</strong> <code>{html.escape(MODEL_NAME)}</code> (Frozen)<br>
             <strong>Head:</strong> <code>CustomBGERegressionHead</code><br>
             <strong>Mode:</strong> {html.escape(mode_label)}<br>
-            <strong>Backend:</strong> {html.escape(backend_label)}<br>
+            <strong>Lingkungan:</strong> {html.escape(env_label)}<br>
             <strong>Paket Soal:</strong> 10 Soal Baku<br>
             <strong>Rentang Skor:</strong> {int(SCORE_MIN)}–{int(SCORE_MAX)} / soal<br>
             <strong>Max Token:</strong> {MAX_LEN}
@@ -740,7 +774,7 @@ with st.sidebar:
     st.divider()
     st.caption(
         "Model Skenario 2 (BGE-M3) menghitung skor secara otomatis berdasarkan teks jawaban "
-        "siswa untuk 10 soal esai Bahasa Indonesia, baik satu per satu maupun massal via CSV."
+        "siswa, baik melalui input manual maupun unggah Excel/CSV untuk perbandingan dengan skor guru."
     )
 
 # ---------------------------------------------------------------------------
@@ -770,9 +804,9 @@ if checkpoint_error is not None:
     st.stop()
 
 # ---------------------------------------------------------------------------
-# 2 Tab Utama: Input Manual vs Upload CSV
+# 2 Tab Utama: Input Manual vs Upload Excel / CSV
 # ---------------------------------------------------------------------------
-tab_manual, tab_csv = st.tabs(["Input Manual", "Upload CSV"])
+tab_manual, tab_batch = st.tabs(["Input Manual", "Upload Excel / CSV"])
 
 # ===========================================================================
 # TAB 1: INPUT MANUAL (1 SISWA, 10 SOAL)
@@ -860,9 +894,7 @@ with tab_manual:
         else:
             t0 = time.perf_counter()
             try:
-                model, tokenizer, device, model_info = get_cached_model(
-                    str(checkpoint_path), hf_token, hf_provider
-                )
+                model, tokenizer, device, model_info = get_cached_model(str(checkpoint_path))
                 with st.spinner(
                     f"Menilai {answered_count} jawaban esai menggunakan {model_info['mode']}..."
                 ):
@@ -900,6 +932,7 @@ with tab_manual:
 
         answered_preds = [p for p in preds if not p["is_empty"]]
         n_answered = len(answered_preds)
+        total_words = sum(p["jumlah_kata"] for p in preds)
 
         total_rounded = sum(p["skor_bulat"] for p in preds)
         total_continuous = sum(p["skor_kontinu"] for p in preds)
@@ -911,7 +944,6 @@ with tab_manual:
 
         max_score = max((p["skor_bulat"] for p in answered_preds), default=0)
         min_score = min((p["skor_bulat"] for p in answered_preds), default=0)
-        predikat = overall_grade(total_rounded)
 
         st.markdown(
             """
@@ -954,8 +986,10 @@ with tab_manual:
             delta_color="off",
         )
         m3.metric(
-            label="Predikat",
-            value=predikat,
+            label="Soal Terjawab",
+            value=f"{n_answered} / 10",
+            delta=f"Total {total_words} kata",
+            delta_color="off",
         )
         m4.metric(
             label="Tertinggi / Terendah",
@@ -974,15 +1008,14 @@ with tab_manual:
                         "(Belum dijawab)"
                         if p["is_empty"]
                         else (
-                            (p["jawaban_bersih"][:80] + "...")
-                            if len(p["jawaban_bersih"]) > 80
+                            (p["jawaban_bersih"][:85] + "...")
+                            if len(p["jawaban_bersih"]) > 85
                             else p["jawaban_bersih"]
                         )
                     ),
                     "Kata": p["jumlah_kata"],
                     "Skor Kontinu": p["skor_kontinu"],
                     "Skor Bulat": p["skor_bulat"],
-                    "Kategori": p["kategori"],
                 }
                 for p in preds
             ]
@@ -1009,14 +1042,12 @@ with tab_manual:
 
         with st.expander("Lihat Detail Lengkap Per Soal"):
             for p in preds:
-                cat_cls = category_css_class(p["kategori"])
                 st.markdown(
                     f"""
                     <div style="margin-bottom:0.25rem;">
                         <strong>Soal {p['no']:02d} ({html.escape(p['topik'])})</strong> —
                         Skor Bulat: <strong><code>{p['skor_bulat']}/10</code></strong>
                         (Kontinu: <code>{p['skor_kontinu']:.2f}</code> · {p['jumlah_kata']} kata)
-                        <span class="cat-tag {cat_cls}">{html.escape(p['kategori'])}</span>
                     </div>
                     """,
                     unsafe_allow_html=True,
@@ -1030,100 +1061,107 @@ with tab_manual:
                     st.divider()
 
 # ===========================================================================
-# TAB 2: UPLOAD CSV (PENILAIAN MASSAL FORMAT WIDE)
+# TAB 2: UPLOAD EXCEL / CSV (FORMAT LONG — PERBANDINGAN ONE-BY-ONE SKOR GURU)
 # ===========================================================================
-with tab_csv:
+with tab_batch:
     st.markdown(
         """
         <div class="section-heading">
             <span class="section-index">01</span>
-            <span class="section-label">Unduh Template &amp; Unggah File CSV</span>
+            <span class="section-label">Unduh Template &amp; Unggah File Excel / CSV</span>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    col_tpl, col_info = st.columns([1.2, 2.8])
-    with col_tpl:
+    col_tpl1, col_tpl2, col_tpl_info = st.columns([1.2, 1.1, 2.2])
+    with col_tpl1:
         st.download_button(
-            label="Unduh Template CSV",
-            data=build_csv_template_bytes(),
-            file_name="template_penilaian_esai_10_soal.csv",
+            label="Unduh Template Excel (.xlsx)",
+            data=build_long_excel_template_bytes(),
+            file_name="template_penilaian_esai_skor_guru.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            width="stretch",
+        )
+    with col_tpl2:
+        st.download_button(
+            label="Unduh Template CSV (.csv)",
+            data=build_long_csv_template_bytes(),
+            file_name="template_penilaian_esai_skor_guru.csv",
             mime="text/csv",
             width="stretch",
         )
-    with col_info:
+    with col_tpl_info:
         st.caption(
-            "Template sudah berisi 1 baris contoh siswa lengkap (10 jawaban) yang dapat "
-            "Anda edit di Excel atau langsung diunggah untuk uji coba."
+            "Template berformat Long (1 baris = 1 soal) dilengkapi kolom opsional Skor_Guru "
+            "untuk membandingkan prediksi model vs label guru secara one-by-one."
         )
 
     uploaded_file = st.file_uploader(
-        "Unggah file CSV jawaban siswa",
-        type=["csv"],
-        key="csv_uploader",
+        "Unggah file Excel (.xlsx) atau CSV (.csv)",
+        type=["xlsx", "xls", "csv"],
+        key="batch_uploader",
     )
 
     if uploaded_file is not None:
         file_bytes = uploaded_file.getvalue()
         file_sig = (uploaded_file.name, len(file_bytes))
-        if st.session_state["csv_file_sig"] != file_sig:
-            st.session_state["csv_file_sig"] = file_sig
-            st.session_state["csv_result"] = None
+        if st.session_state["batch_file_sig"] != file_sig:
+            st.session_state["batch_file_sig"] = file_sig
+            st.session_state["batch_result"] = None
 
         try:
-            df_raw = read_uploaded_csv(file_bytes)
-            df_norm, norm_err = normalize_wide_csv(df_raw)
+            df_raw = read_uploaded_table(uploaded_file.name, file_bytes)
+            df_norm, norm_err = normalize_long_table(df_raw)
         except Exception as exc:
             df_norm, norm_err = None, str(exc)
 
         if norm_err is not None:
             st.error(norm_err)
         elif df_norm is not None:
-            n_students = len(df_norm)
-            total_filled = sum(
-                1
-                for _, r in df_norm.iterrows()
-                for n in range(1, 11)
-                if str(r[f"Jawaban_{n}"]).strip() != ""
+            n_rows = len(df_norm)
+            n_students = int(df_norm["Nama_Siswa"].nunique())
+            n_filled = int((df_norm["Jawaban"].astype(str).str.strip() != "").sum())
+            n_labeled = int(df_norm["Skor_Guru"].notna().sum())
+
+            label_status = (
+                f"Tersedia ({n_labeled}/{n_rows} baris berlabel)"
+                if n_labeled > 0
+                else "Tidak diisi (mode prediksi saja)"
             )
 
             st.markdown(
                 f"""
                 <div class="result-identity">
                     <span><strong>File:</strong> {html.escape(uploaded_file.name)}</span>
+                    <span><strong>Total Baris Esai:</strong> {n_rows} esai</span>
                     <span><strong>Jumlah Siswa:</strong> {n_students} orang</span>
-                    <span><strong>Total Jawaban Terisi:</strong> {total_filled} / {n_students * 10} esai</span>
+                    <span><strong>Jawaban Terisi:</strong> {n_filled}/{n_rows}</span>
+                    <span><strong>Skor Guru:</strong> {html.escape(label_status)}</span>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
 
-            with st.expander(f"Pratinjau Data CSV ({min(n_students, 10)} baris pertama)", expanded=True):
+            with st.expander(f"Pratinjau Data ({min(n_rows, 10)} baris pertama)", expanded=True):
                 st.dataframe(df_norm.head(10), width="stretch", hide_index=True)
 
             run_batch = st.button(
-                f"Hitung Skor Semua Siswa ({n_students} Siswa)",
+                f"Prediksi & Bandingkan ({n_rows} Esai)",
                 type="primary",
                 width="stretch",
-                key="run_csv_batch_btn",
+                key="run_long_batch_btn",
             )
 
             if run_batch:
-                if total_filled == 0:
-                    st.warning("Semua kolom Jawaban_1 sampai Jawaban_10 pada CSV masih kosong.")
+                if n_filled == 0:
+                    st.warning("Semua baris pada kolom Jawaban masih kosong.")
                 else:
                     t0 = time.perf_counter()
                     try:
-                        model, tokenizer, device, model_info = get_cached_model(
-                            str(checkpoint_path), hf_token, hf_provider
-                        )
+                        model, tokenizer, device, model_info = get_cached_model(str(checkpoint_path))
 
-                        flat_answers: list[str] = []
-                        for _, row in df_norm.iterrows():
-                            for n in range(1, 11):
-                                flat_answers.append(str(row[f"Jawaban_{n}"]))
-
+                        answers_list = df_norm["Jawaban"].astype(str).tolist()
                         progress_bar = st.progress(0, text="Memulai penilaian massal...")
 
                         def _on_progress(done: int, total: int) -> None:
@@ -1132,11 +1170,11 @@ with tab_csv:
                                 pct, text=f"Menilai jawaban esai: {done} / {total} ({pct}%)"
                             )
 
-                        flat_preds = predict_essays(
+                        preds_all = predict_essays(
                             model=model,
                             tokenizer=tokenizer,
                             device=device,
-                            answers=flat_answers,
+                            answers=answers_list,
                             batch_size=8,
                             max_len=MAX_LEN,
                             progress_callback=_on_progress,
@@ -1144,106 +1182,140 @@ with tab_csv:
                         progress_bar.empty()
                     except Exception as exc:
                         st.error(f"Terjadi kesalahan saat penilaian massal: {exc}")
-                        flat_preds = None
+                        preds_all = None
 
-                    if flat_preds is not None:
+                    if preds_all is not None:
                         elapsed = time.perf_counter() - t0
 
-                        rekap_rows: list[dict[str, Any]] = []
-                        detail_rows: list[dict[str, Any]] = []
-                        per_student_details: list[dict[str, Any]] = []
+                        has_labels = n_labeled > 0
+                        one_by_one_rows: list[dict[str, Any]] = []
+                        eval_actuals: list[float] = []
+                        eval_preds_cont: list[float] = []
+                        detail_records: list[dict[str, Any]] = []
 
-                        for s_idx, (_, row) in enumerate(df_norm.iterrows()):
-                            student_preds = flat_preds[s_idx * 10 : (s_idx + 1) * 10]
-                            for q_idx, p in enumerate(student_preds):
-                                p["no"] = q_idx + 1
-                                p["topik"] = ESSAY_QUESTIONS[q_idx]["topik"]
-                                p["soal"] = ESSAY_QUESTIONS[q_idx]["soal"]
+                        for idx, ((_, row), pred) in enumerate(
+                            zip(df_norm.iterrows(), preds_all), start=1
+                        ):
+                            no_soal = int(row["No_Soal"])
+                            topik = _topic_for_question(no_soal)
+                            soal_txt = _question_text_for(no_soal)
+                            teacher_raw = row["Skor_Guru"]
+                            has_row_label = teacher_raw is not None and not pd.isna(teacher_raw)
 
-                            n_ans = sum(1 for p in student_preds if not p["is_empty"])
-                            tot_bulat = sum(p["skor_bulat"] for p in student_preds)
-                            tot_kontinu = round(sum(p["skor_kontinu"] for p in student_preds), 2)
-                            avg_bulat = round(tot_bulat / 10.0, 2)
-                            predikat_s = overall_grade(tot_bulat)
+                            teacher_val = float(teacher_raw) if has_row_label else np.nan
+                            teacher_int = int(round(teacher_val)) if has_row_label else None
+                            diff_val = (
+                                int(pred["skor_bulat"] - teacher_int)
+                                if (has_row_label and not pred["is_empty"] and teacher_int is not None)
+                                else None
+                            )
 
-                            rekap_item: dict[str, Any] = {
-                                "No": s_idx + 1,
+                            if has_row_label and not pred["is_empty"]:
+                                eval_actuals.append(teacher_val)
+                                eval_preds_cont.append(float(pred["skor_kontinu"]))
+
+                            item: dict[str, Any] = {
+                                "No": idx,
                                 "Nama_Siswa": row["Nama_Siswa"],
                                 "Nama_Sekolah": row["Nama_Sekolah"],
                                 "Kelas": row["Kelas"],
-                                "Terjawab": f"{n_ans}/10",
+                                "No_Soal": no_soal,
+                                "Topik": topik,
+                                "Jawaban": pred["jawaban_bersih"],
+                                "Kata": pred["jumlah_kata"],
                             }
-                            for q_idx, p in enumerate(student_preds, start=1):
-                                rekap_item[f"S{q_idx}"] = p["skor_bulat"]
-                            rekap_item["Total_Skor"] = tot_bulat
-                            rekap_item["Total_Kontinu"] = tot_kontinu
-                            rekap_item["Rata_Rata"] = avg_bulat
-                            rekap_item["Predikat"] = predikat_s
-                            rekap_rows.append(rekap_item)
+                            if has_labels:
+                                item["Skor_Guru"] = teacher_int if teacher_int is not None else np.nan
+                            item["Prediksi_Kontinu"] = pred["skor_kontinu"]
+                            item["Prediksi_Bulat"] = pred["skor_bulat"]
+                            if has_labels:
+                                item["Selisih"] = diff_val if diff_val is not None else np.nan
 
-                            for p in student_preds:
-                                detail_rows.append(
-                                    {
-                                        "No_Siswa": s_idx + 1,
-                                        "Nama_Siswa": row["Nama_Siswa"],
-                                        "Nama_Sekolah": row["Nama_Sekolah"],
-                                        "Kelas": row["Kelas"],
-                                        "No_Soal": p["no"],
-                                        "Topik": p["topik"],
-                                        "Soal": p["soal"],
-                                        "Jawaban": p["jawaban_bersih"],
-                                        "Jumlah_Kata": p["jumlah_kata"],
-                                        "Skor_Kontinu": p["skor_kontinu"],
-                                        "Skor_Bulat": p["skor_bulat"],
-                                        "Kategori": p["kategori"],
-                                    }
-                                )
-
-                            per_student_details.append(
+                            one_by_one_rows.append(item)
+                            detail_records.append(
                                 {
-                                    "no": s_idx + 1,
+                                    "no": idx,
                                     "nama": row["Nama_Siswa"],
                                     "sekolah": row["Nama_Sekolah"],
                                     "kelas": row["Kelas"],
-                                    "terjawab": n_ans,
-                                    "total_bulat": tot_bulat,
-                                    "total_kontinu": tot_kontinu,
-                                    "predikat": predikat_s,
-                                    "preds": student_preds,
+                                    "no_soal": no_soal,
+                                    "topik": topik,
+                                    "soal": soal_txt,
+                                    "jawaban": pred["jawaban_bersih"],
+                                    "is_empty": pred["is_empty"],
+                                    "kata": pred["jumlah_kata"],
+                                    "skor_guru": teacher_int,
+                                    "pred_kontinu": pred["skor_kontinu"],
+                                    "pred_bulat": pred["skor_bulat"],
+                                    "selisih": diff_val,
                                 }
                             )
 
-                        df_rekap = pd.DataFrame(rekap_rows)
-                        df_detail = pd.DataFrame(detail_rows)
+                        df_one_by_one = pd.DataFrame(one_by_one_rows)
 
-                        st.session_state["csv_result"] = {
+                        # Bangun Rekap Per Siswa
+                        rekap_siswa_rows: list[dict[str, Any]] = []
+                        grouped = df_one_by_one.groupby(
+                            ["Nama_Siswa", "Nama_Sekolah", "Kelas"], sort=False
+                        )
+                        for s_idx, ((s_nama, s_sek, s_kls), grp) in enumerate(grouped, start=1):
+                            tot_pred_bulat = int(grp["Prediksi_Bulat"].sum())
+                            tot_pred_kont = round(float(grp["Prediksi_Kontinu"].sum()), 2)
+                            avg_pred = round(float(grp["Prediksi_Bulat"].mean()), 2)
+                            n_esai_s = len(grp)
+                            rec_s: dict[str, Any] = {
+                                "No": s_idx,
+                                "Nama_Siswa": s_nama,
+                                "Nama_Sekolah": s_sek,
+                                "Kelas": s_kls,
+                                "Jumlah_Esai": n_esai_s,
+                            }
+                            if has_labels and grp["Skor_Guru"].notna().any():
+                                tot_guru = int(grp["Skor_Guru"].dropna().sum())
+                                rec_s["Total_Skor_Guru"] = tot_guru
+                                rec_s["Total_Prediksi_Bulat"] = tot_pred_bulat
+                                rec_s["Total_Prediksi_Kontinu"] = tot_pred_kont
+                                rec_s["Selisih_Total"] = tot_pred_bulat - tot_guru
+                            else:
+                                rec_s["Total_Prediksi_Bulat"] = tot_pred_bulat
+                                rec_s["Total_Prediksi_Kontinu"] = tot_pred_kont
+                            rec_s["Rata_Rata_Model"] = avg_pred
+                            rekap_siswa_rows.append(rec_s)
+
+                        df_rekap_siswa = pd.DataFrame(rekap_siswa_rows)
+
+                        eval_metrics = (
+                            compute_evaluation_metrics(eval_actuals, eval_preds_cont)
+                            if len(eval_actuals) > 0
+                            else None
+                        )
+
+                        st.session_state["batch_result"] = {
                             "filename": uploaded_file.name,
                             "device": model_info["backbone_source"],
                             "elapsed": elapsed,
+                            "n_rows": n_rows,
                             "n_students": n_students,
-                            "total_filled": total_filled,
-                            "df_rekap": df_rekap,
-                            "df_detail": df_detail,
-                            "per_student": per_student_details,
+                            "n_filled": n_filled,
+                            "n_evaluated": len(eval_actuals),
+                            "has_labels": has_labels and len(eval_actuals) > 0,
+                            "metrics": eval_metrics,
+                            "df_one_by_one": df_one_by_one,
+                            "df_rekap_siswa": df_rekap_siswa,
+                            "detail_records": detail_records,
                         }
 
-    if st.session_state["csv_result"] is not None:
-        cres = st.session_state["csv_result"]
-        df_rekap: pd.DataFrame = cres["df_rekap"]
-        df_detail: pd.DataFrame = cres["df_detail"]
-
-        avg_total = float(df_rekap["Total_Skor"].mean())
-        avg_total_kont = float(df_rekap["Total_Kontinu"].mean())
-        idx_max = int(df_rekap["Total_Skor"].idxmax())
-        idx_min = int(df_rekap["Total_Skor"].idxmin())
-        best_row = df_rekap.loc[idx_max]
-        low_row = df_rekap.loc[idx_min]
+    if st.session_state["batch_result"] is not None:
+        bres = st.session_state["batch_result"]
+        df_obo: pd.DataFrame = bres["df_one_by_one"]
+        df_rsiswa: pd.DataFrame = bres["df_rekap_siswa"]
+        metrics: dict[str, float] | None = bres["metrics"]
 
         st.markdown(
             """
             <div class="section-heading" style="margin-top: 1.5rem;">
                 <span class="section-index">02</span>
-                <span class="section-label">Rekap Hasil Penilaian Massal</span>
+                <span class="section-label">Hasil Prediksi &amp; Perbandingan One-by-One</span>
             </div>
             """,
             unsafe_allow_html=True,
@@ -1252,20 +1324,27 @@ with tab_csv:
         st.markdown(
             f"""
             <div class="result-identity">
-                <span><strong>Sumber File:</strong> {html.escape(cres["filename"])}</span>
-                <span><strong>Siswa Dinilai:</strong> {cres["n_students"]} orang</span>
-                <span><strong>Esai Terjawab:</strong> {cres["total_filled"]} / {cres["n_students"] * 10}</span>
-                <span><strong>Waktu Proses:</strong> {cres["elapsed"]:.2f} detik ({html.escape(cres["device"])})</span>
+                <span><strong>Sumber File:</strong> {html.escape(bres["filename"])}</span>
+                <span><strong>Esai Dinilai:</strong> {bres["n_filled"]}/{bres["n_rows"]}</span>
+                <span><strong>Siswa:</strong> {bres["n_students"]} orang</span>
+                <span><strong>Berlabel Guru:</strong> {bres["n_evaluated"]} esai</span>
+                <span><strong>Waktu Proses:</strong> {bres["elapsed"]:.2f} detik ({html.escape(bres["device"])})</span>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
+        # 4 Kartu Metrik Utama (Ringkasan Per Siswa: Jumlah, Rata-rata Total, Tertinggi, Terendah)
+        avg_total = float(df_rsiswa["Total_Prediksi_Bulat"].mean()) if len(df_rsiswa) > 0 else 0.0
+        avg_total_kont = float(df_rsiswa["Total_Prediksi_Kontinu"].mean()) if len(df_rsiswa) > 0 else 0.0
+        best_row = df_rsiswa.loc[int(df_rsiswa["Total_Prediksi_Bulat"].idxmax())]
+        low_row = df_rsiswa.loc[int(df_rsiswa["Total_Prediksi_Bulat"].idxmin())]
+
         cm1, cm2, cm3, cm4 = st.columns(4)
         cm1.metric(
             label="Jumlah Siswa",
-            value=f"{cres['n_students']} Siswa",
-            delta=f"{cres['total_filled']} esai dinilai",
+            value=f"{bres['n_students']} Siswa",
+            delta=f"{bres['n_filled']} esai dinilai",
             delta_color="off",
         )
         cm2.metric(
@@ -1276,94 +1355,133 @@ with tab_csv:
         )
         cm3.metric(
             label="Skor Tertinggi",
-            value=f"{int(best_row['Total_Skor'])} / 100",
+            value=f"{int(best_row['Total_Prediksi_Bulat'])} / 100",
             delta=str(best_row["Nama_Siswa"])[:26],
             delta_color="off",
         )
         cm4.metric(
             label="Skor Terendah",
-            value=f"{int(low_row['Total_Skor'])} / 100",
+            value=f"{int(low_row['Total_Prediksi_Bulat'])} / 100",
             delta=str(low_row["Nama_Siswa"])[:26],
             delta_color="off",
         )
 
+        # Strip ringkas metrik evaluasi (tampil jika kolom Skor_Guru tersedia)
+        if bres["has_labels"] and metrics is not None:
+            st.markdown(
+                f"""
+                <div class="result-identity" style="margin-top: 0.75rem; border-left-color: #3B5B7C;">
+                    <span><strong>Evaluasi vs Skor Guru (N={bres["n_evaluated"]}):</strong></span>
+                    <span><strong>QWK:</strong> {metrics["qwk"]:.4f}</span>
+                    <span><strong>AC2:</strong> {metrics["ac2"]:.4f}</span>
+                    <span><strong>RMSE:</strong> {metrics["rmse"]:.4f}</span>
+                    <span><strong>MAE:</strong> {metrics["mae"]:.4f}</span>
+                    <span><strong>Exact Match:</strong> {metrics["exact_match"]:.1f}%</span>
+                    <span><strong>Selisih &le; 1:</strong> {metrics["within_1"]:.1f}%</span>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+        # Tabel Perbandingan One-by-One (ringkasan jawaban agar tabel enak dibaca)
+        df_display = df_obo.copy()
+        df_display["Jawaban"] = df_display["Jawaban"].apply(
+            lambda x: "(Belum dijawab)" if not str(x).strip() else (str(x)[:75] + "..." if len(str(x)) > 75 else str(x))
+        )
+
+        col_cfg: dict[str, Any] = {
+            "No": st.column_config.NumberColumn("No", width="small"),
+            "Nama_Siswa": st.column_config.TextColumn("Nama Siswa"),
+            "Nama_Sekolah": st.column_config.TextColumn("Sekolah"),
+            "No_Soal": st.column_config.NumberColumn("Soal", width="small"),
+            "Kata": st.column_config.NumberColumn("Kata", width="small"),
+            "Prediksi_Kontinu": st.column_config.NumberColumn("Prediksi Kontinu", format="%.2f"),
+            "Prediksi_Bulat": st.column_config.ProgressColumn(
+                "Prediksi Bulat (2–10)",
+                min_value=0,
+                max_value=10,
+                format="%d / 10",
+            ),
+        }
+        if "Skor_Guru" in df_display.columns:
+            col_cfg["Skor_Guru"] = st.column_config.NumberColumn("Skor Guru", format="%d")
+        if "Selisih" in df_display.columns:
+            col_cfg["Selisih"] = st.column_config.NumberColumn("Selisih (Model − Guru)", format="%+d")
+
         st.dataframe(
-            df_rekap,
+            df_display,
             width="stretch",
             hide_index=True,
-            column_config={
-                "No": st.column_config.NumberColumn("No", width="small"),
-                "Nama_Siswa": st.column_config.TextColumn("Nama Siswa"),
-                "Nama_Sekolah": st.column_config.TextColumn("Sekolah"),
-                "Total_Skor": st.column_config.ProgressColumn(
-                    "Total Skor (0–100)",
-                    min_value=0,
-                    max_value=100,
-                    format="%d / 100",
-                ),
-                "Total_Kontinu": st.column_config.NumberColumn("Kontinu", format="%.2f"),
-                "Rata_Rata": st.column_config.NumberColumn("Rata-rata", format="%.2f"),
-            },
+            column_config=col_cfg,
         )
 
         # Tombol Unduh Hasil CSV & Excel
         dl_col1, dl_col2 = st.columns(2)
-        csv_export_bytes = df_rekap.to_csv(index=False).encode("utf-8-sig")
-        xlsx_export_bytes = build_excel_bytes(df_rekap, df_detail)
+        csv_export_bytes = df_obo.to_csv(index=False).encode("utf-8-sig")
+        xlsx_export_bytes = build_batch_excel_bytes(df_obo, df_rsiswa, metrics=metrics)
 
         with dl_col1:
             st.download_button(
-                label="Unduh Rekap Hasil (.csv)",
+                label="Unduh Perbandingan One-by-One (.csv)",
                 data=csv_export_bytes,
-                file_name="hasil_penilaian_esai.csv",
+                file_name="hasil_perbandingan_esai.csv",
                 mime="text/csv",
                 width="stretch",
             )
         with dl_col2:
             st.download_button(
-                label="Unduh Rekap & Detail (.xlsx)",
+                label="Unduh Hasil Lengkap & Metrik (.xlsx)",
                 data=xlsx_export_bytes,
-                file_name="hasil_penilaian_esai.xlsx",
+                file_name="hasil_perbandingan_esai.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 width="stretch",
             )
 
-        # Rincian Per Siswa
-        with st.expander("Lihat Detail Jawaban & Skor Per Siswa"):
-            student_options = [
-                f"{s['no']:02d}. {s['nama']} ({s['sekolah']} — Skor: {s['total_bulat']}/100)"
-                for s in cres["per_student"]
-            ]
-            selected_label = st.selectbox(
-                "Pilih siswa untuk melihat rincian 10 soal:",
-                options=student_options,
-                key="csv_detail_select",
-            )
-            sel_idx = student_options.index(selected_label)
-            sel_student = cres["per_student"][sel_idx]
+        # Rekap Total Skor Per Siswa
+        with st.expander("Lihat Rekap Total Skor Per Siswa"):
+            st.dataframe(df_rsiswa, width="stretch", hide_index=True)
 
-            st.caption(
-                f"Sekolah: {sel_student['sekolah']} | Kelas: {sel_student['kelas']} | "
-                f"Terjawab: {sel_student['terjawab']}/10 | Total Kontinu: {sel_student['total_kontinu']:.2f} | "
-                f"Predikat: {sel_student['predikat']}"
+        # Inspeksi Detail One-by-One Per Siswa
+        with st.expander("Lihat Detail One-by-One Per Siswa"):
+            unique_students = list(dict.fromkeys(r["nama"] for r in bres["detail_records"]))
+            selected_student = st.selectbox(
+                "Pilih siswa:",
+                options=unique_students,
+                key="batch_detail_student_select",
             )
-            for p in sel_student["preds"]:
-                cat_cls = category_css_class(p["kategori"])
+            student_items = [r for r in bres["detail_records"] if r["nama"] == selected_student]
+            for idx_item, r in enumerate(student_items):
+                score_line = (
+                    f"Prediksi Bulat: <strong><code>{r['pred_bulat']}/10</code></strong> "
+                    f"(Kontinu: <code>{r['pred_kontinu']:.2f}</code> · {r['kata']} kata)"
+                )
+                if r["skor_guru"] is not None:
+                    diff_int = r["selisih"]
+                    if diff_int == 0:
+                        diff_cls = "diff-exact"
+                    elif diff_int is not None and abs(diff_int) == 1:
+                        diff_cls = "diff-close"
+                    else:
+                        diff_cls = "diff-far"
+                    diff_txt = _format_signed_diff(diff_int) if diff_int is not None else "-"
+                    score_line = (
+                        f"Skor Guru: <strong><code>{r['skor_guru']}/10</code></strong> &nbsp;vs&nbsp; "
+                        f"{score_line}"
+                        f"<span class='diff-tag {diff_cls}'>Selisih: {diff_txt}</span>"
+                    )
+
                 st.markdown(
                     f"""
                     <div style="margin-bottom:0.25rem;">
-                        <strong>Soal {p['no']:02d} ({html.escape(p['topik'])})</strong> —
-                        Skor Bulat: <strong><code>{p['skor_bulat']}/10</code></strong>
-                        (Kontinu: <code>{p['skor_kontinu']:.2f}</code> · {p['jumlah_kata']} kata)
-                        <span class="cat-tag {cat_cls}">{html.escape(p['kategori'])}</span>
+                        <strong>Soal {r['no_soal']:02d} ({html.escape(r['topik'])})</strong> — {score_line}
                     </div>
                     """,
                     unsafe_allow_html=True,
                 )
-                st.caption(f"Pertanyaan: {p['soal']}")
-                if p["is_empty"]:
+                st.caption(f"Pertanyaan: {r['soal']}")
+                if r["is_empty"]:
                     st.info("Belum dijawab.")
                 else:
-                    st.write(p["jawaban_bersih"])
-                if p["no"] < 10:
+                    st.write(r["jawaban"])
+                if idx_item < len(student_items) - 1:
                     st.divider()
