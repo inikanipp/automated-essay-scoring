@@ -1,0 +1,33 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# File model mentah berukuran besar (>100 MB, ditolak GitHub)
+*.bin
+
+# Dataset & file ekspor lokal
+*.xlsx
+*.xls
+*.csv
+
+# Rahasia / Token API (JANGAN PERNAH di-push ke GitHub!)
+.streamlit/secrets.toml
+.env
+.env.*
+
+# File Docker (tidak diperlukan untuk Streamlit Community Cloud)
+Dockerfile
+.dockerignore
+
+# File sistem & editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
